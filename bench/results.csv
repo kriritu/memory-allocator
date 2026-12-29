@@ -1,0 +1,21 @@
+trace,policy,operations,peak_block_bytes,heap_bytes,peak_fragmentation_pct,mops_per_s
+gcc-cc1,implicit first-fit,129064,3029728,3203056,5.41,0.18
+gcc-cc1,explicit first-fit,129064,3028528,4060144,25.41,51.47
+gcc-cc1,explicit best-fit,129064,3030016,3155248,3.97,17.35
+gcc-cc1,segregated-fit,129064,3029664,3121040,2.93,34.62
+git,implicit first-fit,2038,337648,353904,4.59,3.07
+git,explicit first-fit,2038,337568,564032,40.15,13.73
+git,explicit best-fit,2038,337696,353888,4.58,19.08
+git,segregated-fit,2038,337712,353888,4.57,15.80
+jq,implicit first-fit,96255,4180656,4193104,0.30,0.01
+jq,explicit first-fit,96255,4180704,4193104,0.30,28.52
+jq,explicit best-fit,96255,4180848,4193104,0.29,25.37
+jq,segregated-fit,96255,4180608,4193104,0.30,19.70
+perl,implicit first-fit,37654,2111824,2196800,3.87,0.05
+perl,explicit first-fit,37654,2110736,2369168,10.91,21.75
+perl,explicit best-fit,37654,2111664,2190928,3.62,26.40
+perl,segregated-fit,37654,2111664,2175952,2.95,16.62
+python,implicit first-fit,206421,5922560,5979408,0.95,0.01
+python,explicit first-fit,206421,5922176,6258832,5.38,8.98
+python,explicit best-fit,206421,5921344,5974112,0.88,1.55
+python,segregated-fit,206421,5921408,5975440,0.90,23.70

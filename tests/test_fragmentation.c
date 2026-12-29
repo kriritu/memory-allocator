@@ -52,9 +52,9 @@ int main(void) {
     }
     print_block("X placed at", X);
 
-    if (X == A) printf("-> A-hole (first-fit)\n");
+    if (X == A) printf("-> A-hole\n");
     else if (X == C) printf("-> C-hole\n");
-    else if (X == E) printf("-> E-hole (best-fit)\n");
+    else if (X == E) printf("-> E-hole\n");
     else printf("-> somewhere else\n");
 
     return 0;

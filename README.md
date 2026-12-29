@@ -1,109 +1,146 @@
-# Custom Memory Allocator in C
+# Custom Memory Allocator (C, with C++17 tests and benchmarks)
 
-A from-scratch implementation of `malloc()`, `free()`, and `realloc()` in C,
-built directly on `sbrk()` and `mmap()` — no standard library heap functions.
+`malloc()`, `free()` and `realloc()` written from scratch on `sbrk()` and
+`mmap()`, with no standard library heap functions. The allocator is C11. The
+stress test and the trace benchmark are C++17.
 
 ## Features
 
-- [x] Heap initialization with prologue/epilogue sentinel blocks
-- [x] Implicit free list with header/footer boundary tags
-- [x] `mm_malloc()` — first-fit and best-fit placement (switchable at compile time)
-- [x] `mm_free()` with O(1) coalescing of adjacent free blocks (all 4 cases)
-- [x] `mm_realloc()` with in-place growth and copy fallback
-- [x] Large-allocation path via `mmap()`/`munmap()` for requests ≥ 128KB
-- [x] Validated with Valgrind and AddressSanitizer (0 errors across all tests)
-- [x] Fragmentation comparison: first-fit vs best-fit
+- Explicit doubly linked free lists, with links stored inside free blocks
+- Boundary tags for O(1) coalescing with both neighbours
+- Three placement policies: first-fit, best-fit and segregated-fit, plus an
+  implicit-list first-fit baseline to compare against
+- `mm_realloc()` that grows in place when the right neighbour is free
+- `mmap()`/`munmap()` for requests of 128 KB or more
+- Benchmarks on allocation traces recorded from real programs
+- Checked with Valgrind, AddressSanitizer and UBSan
 
 ## Design
 
 ### Block layout
-Each block (free or allocated) is wrapped in an 8-byte header and 8-byte
-footer encoding size and allocation status, packed into one word
-(`size | alloc_bit`). This "boundary tag" technique allows O(1) traversal
-in both directions across the heap — essential for constant-time coalescing.
 
-Sentinel prologue and epilogue blocks bookend the heap so forward/backward
-traversal never reads out of bounds.
-
-### Placement policy
-Two strategies are implemented and switchable via a compile-time flag:
-- **First-fit**: returns the first free block large enough. Fast — stops
-  scanning as soon as a candidate is found.
-- **Best-fit**: scans the entire free list and returns the smallest block
-  that still fits. Slower per call, but reduces fragmentation by preserving
-  larger free blocks for future large requests.
-
-Build either with:
-```bash
-make test              # first-fit
-make test-bestfit       # best-fit
+```
+allocated: | header | payload ...                  | footer |
+free:      | header | next | prev | (unused) ...   | footer |
 ```
 
-### Large allocations
-Requests ≥ 128KB bypass the implicit free list entirely and go straight to
-`mmap()`, getting their own independent OS mapping. `mm_free()` detects
-these and calls `munmap()`, returning the memory to the OS immediately —
-something `sbrk()` alone can never do for memory in the middle of the heap.
+Header and footer hold `size | mmap flag | allocated flag`. Sizes are multiples
+of 16, which leaves the low bits free. The footer is what lets `mm_free()` find
+the previous block, so merging takes constant time. The smallest block is 32
+bytes: header, two links and footer.
 
-### Realloc
-`mm_realloc()` tries to grow in place first (absorbing a free next-neighbor
-via the same boundary-tag check used in coalescing) before falling back to
-allocate-new + copy + free-old. This avoids an unnecessary copy whenever
-possible.
+### Placement policies
 
-## Fragmentation Comparison: First-Fit vs Best-Fit
+Chosen at compile time with `-DPLACEMENT_POLICY=<n>`:
 
-Test setup: create 3 free "holes" of sizes 224, 416, and 128 bytes
-(separated by allocated blocks), then request a 96-byte allocation that
-fits in all three.
+| n | Policy | Search |
+|---|---|---|
+| 0 | explicit first-fit | one LIFO free list, first block that fits |
+| 1 | explicit best-fit | one LIFO free list, smallest block that fits |
+| 2 | segregated-fit | a list per size class, first fit from the request's class up |
+| 3 | implicit first-fit | baseline: walks every block in the heap |
 
-| Policy    | Block chosen | Size | Leftover fragment | Larger holes preserved? |
-|-----------|-------------|------|--------------------|--------------------------|
-| First-fit | A-hole      | 224  | 128 bytes          | No — consumed the biggest hole |
-| Best-fit  | E-hole      | 128  | 32 bytes           | Yes — 224 and 416 holes left intact |
+Segregated-fit has one class per 16-byte step up to 512 bytes, then one per
+power of two.
 
-First-fit is faster per allocation (stops at the first match) but can
-consume large free blocks unnecessarily. Best-fit scans the entire free
-list but preserves larger blocks for future large requests, trading
-search time for lower fragmentation.
+### Large requests
 
-## Validation
+Requests of 128 KB or more get their own `mmap()` region. The block's own header
+carries an mmap flag, so `mm_free()` knows to call `munmap()`.
 
-Tested under both Valgrind (Memcheck) and AddressSanitizer across every
-core operation — heap init, malloc under both placement policies, free
-with full boundary-tag coalescing, realloc (in-place and fallback paths),
-and the mmap large-allocation path. **0 errors detected by either tool.**
+### Sharing the program break
+
+If other code moves the program break, the next `sbrk()` is no longer adjacent
+to this heap. `extend_heap()` detects that and starts a new heap segment.
+
+## Benchmarks
+
+The traces in `traces/` were recorded with `tools/trace_record.c` (an
+`LD_PRELOAD` library) from `gcc` (cc1) compiling `mm.c`, `git log -p`, a `jq`
+query, a Perl word index and a Python JSON script. They hold only block ids and
+sizes.
+
+**Peak fragmentation**: the share of the heap not in allocated blocks at the
+busiest moment (lower is better).
+
+| Trace | Operations | implicit first-fit | explicit first-fit | explicit best-fit | segregated-fit |
+|---|---:|---:|---:|---:|---:|
+| gcc-cc1 | 129,064 | 5.41% | 25.41% | 3.97% | 2.93% |
+| git | 2,038 | 4.59% | 40.15% | 4.58% | 4.57% |
+| jq | 96,255 | 0.30% | 0.30% | 0.29% | 0.30% |
+| perl | 37,654 | 3.87% | 10.91% | 3.62% | 2.95% |
+| python | 206,421 | 0.95% | 5.38% | 0.88% | 0.90% |
+| **mean** | | **3.02%** | **16.43%** | **2.67%** | **2.33%** |
+
+**Throughput** in million operations per second (higher is better), median of
+three runs:
+
+| Trace | Operations | implicit first-fit | explicit first-fit | explicit best-fit | segregated-fit |
+|---|---:|---:|---:|---:|---:|
+| gcc-cc1 | 129,064 | 0.18 | 51.47 | 17.35 | 34.62 |
+| git | 2,038 | 3.07 | 13.73 | 19.08 | 15.80 |
+| jq | 96,255 | 0.01 | 28.52 | 25.37 | 19.70 |
+| perl | 37,654 | 0.05 | 21.75 | 26.40 | 16.62 |
+| python | 206,421 | 0.01 | 8.98 | 1.55 | 23.70 |
+
+Measured on an Intel Xeon at 2.10 GHz (cloud VM), GCC 13.3, `-O2`. Fragmentation
+is the same on every run. Throughput depends on the machine. Reproduce with
+`make bench`; raw numbers are in `bench/results.csv`.
+
+What the numbers show:
+
+- Segregated-fit had the lowest mean fragmentation. Against explicit first-fit
+  it fell from 16.43% to 2.33%.
+- The gain over the *implicit* first-fit baseline is much smaller (3.02% to
+  2.33%). That baseline searches in address order, which packs well. A LIFO list
+  hands out whichever block was freed last, and splits large blocks for small
+  requests.
+- Implicit first-fit pays for its packing in speed, because every allocation
+  walks the heap.
+- Best-fit packs almost as well as segregated-fit but scans its whole list, which
+  shows on the Python trace.
+
+## Testing
+
+`tests/test_stress.cpp` runs 200,000 random operations per policy. It checks
+every payload for corruption, checks alignment, moves the program break to force
+new segments, and calls `mm_checkheap()` throughout. It also covers two bugs
+fixed in this version:
+
+- **Large blocks were never unmapped.** The stored size was overwritten with 0
+  right after being written, so `mm_free()` did not recognise the block.
+- **Some small blocks leaked.** `mm_free()` detected mmapped blocks by reading the
+  word before the header, which is the previous block's footer. After a free
+  block of 128 KB or more, a normal block was passed to `munmap()`.
+
+Neither Valgrind nor AddressSanitizer reports these, since they do not track
+blocks inside a custom `sbrk()` heap. The heap checker and explicit tests do.
+
+## Build
 
 ```bash
-make valgrind-test   # Valgrind Memcheck
-make asan-test        # AddressSanitizer
+make test            # all policies
+make asan-test       # AddressSanitizer + UBSan
+make valgrind-test   # Valgrind
+make bench           # replay every trace under every policy
+make demo            # printed walk-through of splitting and coalescing
 ```
 
-## Build & Test
+Needs Linux on x86-64, GCC, Python 3, and Valgrind for `make valgrind-test`.
+
+To record a new trace:
 
 ```bash
-make test              # build + run full test suite (first-fit)
-make test-bestfit       # build + run with best-fit policy
-make test-frag          # fragmentation comparison test (first-fit)
-make test-frag-bestfit  # fragmentation comparison test (best-fit)
-make test-mmap          # large-allocation (mmap) test
-make valgrind-test       # Valgrind validation
-make asan-test           # AddressSanitizer validation
-make clean               # remove build artifacts
+make build/trace_record.so
+TRACE_OUT=raw.txt LD_PRELOAD=$PWD/build/trace_record.so some-program args
+python3 tools/normalize_trace.py raw.txt traces/some-program.rep.gz
 ```
 
-## Known Limitations / Future Improvements
+## Limitations
 
-- Implicit free list means `find_fit`/`find_fit_best` are O(n) in the
-  number of blocks; an explicit free list (storing next/prev pointers in
-  freed blocks) would make allocation faster at the cost of a larger
-  minimum block size.
-- The mmap-block detection in `mm_free()` reads a stored size value just
-  before the payload pointer rather than using a dedicated tag bit — works
-  correctly here, but a cleaner design would reserve an explicit flag bit
-  in a proper header, consistent with the rest of the allocator.
-- No thread safety — a real allocator would need locking or per-thread
-  arenas for concurrent use.
+- Not thread-safe.
+- Memory taken with `sbrk()` is reused but never returned to the OS.
+- The trace recorder supports single-threaded glibc programs.
 
 ## What I Learned
 

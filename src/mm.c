@@ -1,234 +1,355 @@
 #define _DEFAULT_SOURCE
 #include "mm.h"
-#include <unistd.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #ifndef PLACEMENT_POLICY
-#define PLACEMENT_POLICY 0  /* 0 = first-fit, 1 = best-fit */
+#define PLACEMENT_POLICY POLICY_FIRST_FIT
 #endif
 
-#include <sys/mman.h>
+#define USES_FREE_LISTS (PLACEMENT_POLICY != POLICY_IMPLICIT_FIRST)
 
-#define MMAP_THRESHOLD (128 * 1024)
+/* The heap is one or more segments, each contiguous:
+ *   | link | prologue hdr | prologue ftr | blocks ... | epilogue hdr |
+ * There is normally one segment. If something else in the process moves the
+ * program break, the next sbrk() is not adjacent to our heap, so a new segment
+ * is started. link holds the next segment's prologue payload, or 0. */
+static char *heap_listp;   /* first segment's prologue payload */
+static char *last_segment; /* most recent segment's prologue payload */
+static char *heap_end;     /* one past the last epilogue */
+static size_t heap_bytes;  /* total bytes obtained from sbrk() */
 
-static void *mm_malloc_mmap(size_t size) {
-    size_t total_size = size + DSIZE; /* room for our own header/footer-equivalent */
-    /* round up to page size for cleanliness, though mmap does this internally anyway */
-    void *region = mmap(NULL, total_size, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (region == MAP_FAILED)
-        return NULL;
+#define SEGMENT_LINK(seg) ((char *)(seg) - DSIZE)
+#define NEXT_SEGMENT(seg) ((char *)GET(SEGMENT_LINK(seg)))
 
-    /* store the mmap'd region's total size at the very start, so mm_free knows
-       how much to munmap later; return pointer just past this bookkeeping word */
-    *(size_t *)region = total_size;
-    PUT((char *)region + WSIZE - WSIZE, 0); /* not strictly needed, placeholder if you want a header flag here too */
+/* ---------- Explicit free lists ---------- */
 
-    return (char *)region + DSIZE; /* payload starts after our bookkeeping word(s) */
+#if USES_FREE_LISTS
+
+/* Free blocks store their list neighbours in the payload. */
+#define NEXT_FREE(bp) (*(void **)(bp))
+#define PREV_FREE(bp) (*(void **)((char *)(bp) + WSIZE))
+
+#if PLACEMENT_POLICY == POLICY_SEGREGATED
+/* Classes 0-30 hold exactly one size each (32, 48, ... 512 bytes). Above that,
+ * one class per power of two: 513-1024, 1025-2048, and so on. */
+#define EXACT_MAX 512
+#define EXACT_CLASSES ((EXACT_MAX - MIN_BLOCK) / DSIZE + 1)
+#define NUM_LISTS (EXACT_CLASSES + 20)
+
+static int list_index(size_t size) {
+    if (size <= EXACT_MAX)
+        return (int)((size - MIN_BLOCK) / DSIZE);
+    int i = EXACT_CLASSES;
+    for (size_t limit = 2 * EXACT_MAX; size > limit && i < NUM_LISTS - 1; limit *= 2)
+        i++;
+    return i;
+}
+#else
+#define NUM_LISTS 1
+static int list_index(size_t size) { (void)size; return 0; }
+#endif
+
+static void *free_lists[NUM_LISTS];
+
+static void insert_free(void *bp) {
+    void **head = &free_lists[list_index(GET_SIZE(HDRP(bp)))];
+    NEXT_FREE(bp) = *head;
+    PREV_FREE(bp) = NULL;
+    if (*head != NULL)
+        PREV_FREE(*head) = bp;
+    *head = bp;
 }
 
-static void mm_free_mmap(void *bp) {
-    void *region = (char *)bp - DSIZE;
-    size_t total_size = *(size_t *)region;
-    munmap(region, total_size);
+/* Must be called before the block's size changes, as size picks the list. */
+static void remove_free(void *bp) {
+    void *next = NEXT_FREE(bp), *prev = PREV_FREE(bp);
+    if (prev != NULL)
+        NEXT_FREE(prev) = next;
+    else
+        free_lists[list_index(GET_SIZE(HDRP(bp)))] = next;
+    if (next != NULL)
+        PREV_FREE(next) = prev;
 }
 
+#else
+static void insert_free(void *bp) { (void)bp; }
+static void remove_free(void *bp) { (void)bp; }
+#endif
 
-static char *heap_listp; /* points to the prologue block's payload */
-static void *coalesce(void *bp);
+/* ---------- Block helpers ---------- */
 
-static void *extend_heap(size_t words) {
-    char *bp;
-    size_t size;
-
-    /* Always request an even number of words, to keep 16-byte alignment */
-    size = (words % 2) ? (words + 1) * WSIZE : words * WSIZE;
-
-    if ((long)(bp = sbrk(size)) == -1)
-        return NULL;
-
-    /* Initialize free block header/footer, and the new epilogue header */
-    PUT(HDRP(bp), PACK(size, 0));         /* free block header */
-    PUT(FTRP(bp), PACK(size, 0));         /* free block footer */
-    PUT(HDRP(NEXT_BLKP(bp)), PACK(0, 1)); /* new epilogue header */
-
-    /* Coalescing comes on Day 3 — for now, just return the new free block as-is */
-    return coalesce(bp);
+static void set_block(void *bp, size_t size, size_t alloc) {
+    PUT(HDRP(bp), PACK(size, alloc));
+    PUT(FTRP(bp), PACK(size, alloc));
 }
-//reallocating free space back to heap
+
+/* Round a request up to a block size. Returns 0 if it would overflow. */
+static size_t block_size(size_t size) {
+    if (size > SIZE_MAX - 2 * DSIZE)
+        return 0;
+    if (size <= DSIZE)
+        return MIN_BLOCK;
+    return DSIZE * ((size + DSIZE + (DSIZE - 1)) / DSIZE);
+}
+
+/* Merge a newly free block with free neighbours in O(1) using their boundary
+ * tags, then add the result to its free list. bp must not be on a list yet. */
 static void *coalesce(void *bp) {
-    size_t prev_alloc = GET_ALLOC(FTRP(PREV_BLKP(bp)));
-    size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLKP(bp)));
     size_t size = GET_SIZE(HDRP(bp));
+    void *prev = PREV_BLKP(bp), *next = NEXT_BLKP(bp);
 
-    if (prev_alloc && next_alloc) {
-        return bp;
-    } else if (prev_alloc && !next_alloc) {
-        size += GET_SIZE(HDRP(NEXT_BLKP(bp)));
-        PUT(HDRP(bp), PACK(size, 0));
-        PUT(FTRP(bp), PACK(size, 0));
-    } else if (!prev_alloc && next_alloc) {
-        size += GET_SIZE(HDRP(PREV_BLKP(bp)));
-        PUT(FTRP(bp), PACK(size, 0));
-        PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
-        bp = PREV_BLKP(bp);
-    } else {
-        size += GET_SIZE(HDRP(PREV_BLKP(bp))) + GET_SIZE(FTRP(NEXT_BLKP(bp)));
-        PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
-        PUT(FTRP(NEXT_BLKP(bp)), PACK(size, 0));
-        bp = PREV_BLKP(bp);
+    if (!GET_ALLOC(HDRP(next))) {
+        remove_free(next);
+        size += GET_SIZE(HDRP(next));
     }
+    if (!GET_ALLOC((char *)bp - DSIZE)) { /* previous block's footer */
+        remove_free(prev);
+        size += GET_SIZE(HDRP(prev));
+        bp = prev;
+    }
+    set_block(bp, size, 0);
+    insert_free(bp);
     return bp;
 }
 
+/* Mark a block of csize bytes (not on any list) as allocated, giving back the
+ * tail if it is large enough to be a block of its own. */
+static void allocate_and_split(void *bp, size_t csize, size_t asize) {
+    if (csize - asize >= MIN_BLOCK) {
+        set_block(bp, asize, 1);
+        void *rest = NEXT_BLKP(bp);
+        set_block(rest, csize - asize, 0);
+        coalesce(rest);
+    } else {
+        set_block(bp, csize, 1);
+    }
+}
+
+/* ---------- Growing the heap ---------- */
+
+static int new_segment(void) {
+    char *p = sbrk(0);
+    size_t pad = (DSIZE - (uintptr_t)p % DSIZE) % DSIZE;
+    if ((p = sbrk((intptr_t)(pad + 4 * WSIZE))) == (void *)-1)
+        return -1;
+    heap_bytes += pad + 4 * WSIZE;
+    p += pad;
+
+    PUT(p, 0);                              /* link to the next segment */
+    PUT(p + 1 * WSIZE, PACK(DSIZE, 1));     /* prologue header */
+    PUT(p + 2 * WSIZE, PACK(DSIZE, 1));     /* prologue footer */
+    PUT(p + 3 * WSIZE, PACK(0, 1));         /* epilogue header */
+
+    char *segment = p + 2 * WSIZE;
+    if (last_segment != NULL)
+        PUT(SEGMENT_LINK(last_segment), (size_t)segment);
+    last_segment = segment;
+    heap_end = p + 4 * WSIZE;
+    return 0;
+}
+
+/* size must be a multiple of DSIZE */
+static void *extend_heap(size_t size) {
+    if (sbrk(0) != (void *)heap_end && new_segment() != 0)
+        return NULL;
+
+    char *bp = sbrk((intptr_t)size);
+    if (bp == (void *)-1)
+        return NULL;
+    heap_bytes += size;
+    heap_end += size;
+
+    set_block(bp, size, 0);               /* overwrites the old epilogue */
+    PUT(HDRP(NEXT_BLKP(bp)), PACK(0, 1)); /* new epilogue */
+    return coalesce(bp);
+}
+
 void *mm_init(void) {
-    /* Create the initial empty heap: 4 words for alignment padding + prologue + epilogue */
-    if ((heap_listp = sbrk(4 * WSIZE)) == (void *)-1)
+#if USES_FREE_LISTS
+    for (int i = 0; i < NUM_LISTS; i++)
+        free_lists[i] = NULL;
+#endif
+    heap_bytes = 0;
+    last_segment = NULL;
+    if (new_segment() != 0)
         return NULL;
-
-    PUT(heap_listp, 0);                            /* alignment padding */
-    PUT(heap_listp + (1 * WSIZE), PACK(DSIZE, 1));  /* prologue header */
-    PUT(heap_listp + (2 * WSIZE), PACK(DSIZE, 1));  /* prologue footer */
-    PUT(heap_listp + (3 * WSIZE), PACK(0, 1));      /* epilogue header */
-    heap_listp += (2 * WSIZE); /* heap_listp now points between prologue header and footer */
-
-    /* Extend the empty heap with a free block of CHUNKSIZE bytes */
-    if (extend_heap(CHUNKSIZE / WSIZE) == NULL)
+    heap_listp = last_segment;
+    if (extend_heap(CHUNKSIZE) == NULL)
         return NULL;
-
     return heap_listp;
 }
 
-static void *find_fit(size_t asize) {
-    void *bp;
-    for (bp = heap_listp; GET_SIZE(HDRP(bp)) > 0; bp = NEXT_BLKP(bp)) {
-        if (!GET_ALLOC(HDRP(bp)) && (asize <= GET_SIZE(HDRP(bp)))){
-            
-            return bp;
-        }
-    }
-    
-    return NULL; /* no fit found */
-}
-static void *find_fit_best(size_t asize) {
-    void *bp, *best = NULL;
-    size_t best_size = (size_t)-1;
+/* ---------- Placement ---------- */
 
-    for (bp = heap_listp; GET_SIZE(HDRP(bp)) > 0; bp = NEXT_BLKP(bp)) {
-        size_t bsize = GET_SIZE(HDRP(bp));
-        if (!GET_ALLOC(HDRP(bp)) && asize <= bsize && bsize < best_size) {
+#if PLACEMENT_POLICY == POLICY_IMPLICIT_FIRST
+static void *find_fit(size_t asize) {
+    for (char *seg = heap_listp; seg != NULL; seg = NEXT_SEGMENT(seg))
+        for (char *bp = seg; GET_SIZE(HDRP(bp)) > 0; bp = NEXT_BLKP(bp))
+            if (!GET_ALLOC(HDRP(bp)) && asize <= GET_SIZE(HDRP(bp)))
+                return bp;
+    return NULL;
+}
+#elif PLACEMENT_POLICY == POLICY_BEST_FIT
+static void *find_fit(size_t asize) {
+    void *best = NULL;
+    size_t best_size = SIZE_MAX;
+    for (void *bp = free_lists[0]; bp != NULL; bp = NEXT_FREE(bp)) {
+        size_t size = GET_SIZE(HDRP(bp));
+        if (size == asize)
+            return bp;
+        if (size > asize && size < best_size) {
             best = bp;
-            best_size = bsize;
+            best_size = size;
         }
     }
     return best;
 }
-
-static void place(void *bp, size_t asize) {
-    size_t csize = GET_SIZE(HDRP(bp));
-    
-
-    if ((csize - asize) >= (2 * DSIZE)) {
-        /* split: allocate front, leave a free block behind */
-        PUT(HDRP(bp), PACK(asize, 1));
-        PUT(FTRP(bp), PACK(asize, 1));
-        bp = NEXT_BLKP(bp);
-        PUT(HDRP(bp), PACK(csize - asize, 0));
-        PUT(FTRP(bp), PACK(csize - asize, 0));
-    } else {
-        /* no useful split possible — allocate whole block */
-        PUT(HDRP(bp), PACK(csize, 1));
-        PUT(FTRP(bp), PACK(csize, 1));
-    }
+#else /* first fit, over one list or over each size class from asize's up */
+static void *find_fit(size_t asize) {
+    for (int i = list_index(asize); i < NUM_LISTS; i++)
+        for (void *bp = free_lists[i]; bp != NULL; bp = NEXT_FREE(bp))
+            if (asize <= GET_SIZE(HDRP(bp)))
+                return bp;
+    return NULL;
 }
+#endif
+
+/* ---------- Large requests ---------- */
+
+/* Layout: | unused word | header (size, mmap flag, allocated) | payload ... |
+ * The flag is in the block's own header, so mm_free() never has to guess. */
+static void *malloc_mmap(size_t size) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (size > SIZE_MAX - DSIZE - page)
+        return NULL;
+    size_t total = (size + DSIZE + page - 1) / page * page;
+    char *region = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (region == MAP_FAILED)
+        return NULL;
+    PUT(region + WSIZE, PACK3(total, 1, 1));
+    return region + DSIZE;
+}
+
+/* ---------- Public API ---------- */
 
 void *mm_malloc(size_t size) {
-    size_t asize;
-    size_t extendsize;
-    char *bp;
-
     if (size == 0)
         return NULL;
-
     if (size >= MMAP_THRESHOLD)
-        return mm_malloc_mmap(size);
+        return malloc_mmap(size);
 
-    if (size <= DSIZE)
-        asize = 2 * DSIZE;
-    else
-        asize = DSIZE * ((size + DSIZE + (DSIZE - 1)) / DSIZE);
-
-#if PLACEMENT_POLICY == 1
-    if ((bp = find_fit_best(asize)) != NULL) {
-#else
-    if ((bp = find_fit(asize)) != NULL) {
-#endif
-        place(bp, asize);
-        return bp;
-    }
-
-    extendsize = MAX(asize, CHUNKSIZE);
-    if ((bp = extend_heap(extendsize / WSIZE)) == NULL)
+    size_t asize = block_size(size);
+    void *bp = find_fit(asize);
+    if (bp == NULL && (bp = extend_heap(MAX(asize, CHUNKSIZE))) == NULL)
         return NULL;
-    place(bp, asize);
+    remove_free(bp);
+    allocate_and_split(bp, GET_SIZE(HDRP(bp)), asize);
     return bp;
 }
+
 void mm_free(void *bp) {
     if (bp == NULL)
         return;
-    size_t maybe_mmap_size = *(size_t *)((char *)bp - DSIZE);
-    if (maybe_mmap_size >= MMAP_THRESHOLD) {
-        mm_free_mmap(bp);
+    if (GET_MMAP(HDRP(bp))) {
+        munmap((char *)bp - DSIZE, GET_SIZE(HDRP(bp)));
         return;
     }
-
-    size_t size = GET_SIZE(HDRP(bp));
-
-    PUT(HDRP(bp), PACK(size, 0));
-    PUT(FTRP(bp), PACK(size, 0));
     coalesce(bp);
 }
 
 void *mm_realloc(void *ptr, size_t size) {
     if (ptr == NULL)
         return mm_malloc(size);
-
     if (size == 0) {
         mm_free(ptr);
         return NULL;
     }
 
-    size_t asize;
-    if (size <= DSIZE)
-        asize = 2 * DSIZE;
-    else
-        asize = DSIZE * ((size + DSIZE + (DSIZE - 1)) / DSIZE);
-
     size_t old_size = GET_SIZE(HDRP(ptr));
+    size_t capacity = old_size - DSIZE; /* payload bytes available now */
 
-    if (asize <= old_size) {
-        return ptr;
-    }
-
-    size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLKP(ptr)));
-    size_t next_size = GET_SIZE(HDRP(NEXT_BLKP(ptr)));
-
-    if (!next_alloc && (old_size + next_size) >= asize) {
-        size_t new_size = old_size + next_size;
-        PUT(HDRP(ptr), PACK(new_size, 1));
-        PUT(FTRP(ptr), PACK(new_size, 1));
-        return ptr;
+    if (GET_MMAP(HDRP(ptr))) {
+        if (size >= MMAP_THRESHOLD && size <= capacity)
+            return ptr;
+    } else {
+        size_t asize = block_size(size);
+        if (asize == 0)
+            return NULL;
+        if (asize <= old_size) {
+            allocate_and_split(ptr, old_size, asize);
+            return ptr;
+        }
+        /* Grow in place by absorbing a free right neighbour. */
+        void *next = NEXT_BLKP(ptr);
+        size_t joined = old_size + GET_SIZE(HDRP(next));
+        if (!GET_ALLOC(HDRP(next)) && joined >= asize) {
+            remove_free(next);
+            allocate_and_split(ptr, joined, asize);
+            return ptr;
+        }
     }
 
     void *new_ptr = mm_malloc(size);
     if (new_ptr == NULL)
         return NULL;
-
-    size_t copy_size = old_size - DSIZE;
-    if (size < copy_size)
-        copy_size = size;
-
-    memcpy(new_ptr, ptr, copy_size);
+    memcpy(new_ptr, ptr, size < capacity ? size : capacity);
     mm_free(ptr);
     return new_ptr;
+}
+
+/* ---------- Diagnostics ---------- */
+
+size_t mm_heap_bytes(void) { return heap_bytes; }
+
+const char *mm_policy_name(void) {
+    static const char *const names[] = {"explicit first-fit", "explicit best-fit",
+                                        "segregated-fit", "implicit first-fit"};
+    return names[PLACEMENT_POLICY];
+}
+
+static int fail(const char *what, void *bp) {
+    fprintf(stderr, "mm_checkheap: %s at %p\n", what, bp);
+    return 1;
+}
+
+int mm_checkheap(void) {
+    size_t free_in_heap = 0;
+    for (char *seg = heap_listp; seg != NULL; seg = NEXT_SEGMENT(seg)) {
+        int prev_free = 0;
+        for (char *bp = seg; GET_SIZE(HDRP(bp)) > 0; bp = NEXT_BLKP(bp)) {
+            int is_free = !GET_ALLOC(HDRP(bp));
+            if ((uintptr_t)bp % DSIZE != 0)
+                return fail("misaligned block", bp);
+            if (GET(HDRP(bp)) != GET(FTRP(bp)))
+                return fail("header and footer differ", bp);
+            if (is_free && prev_free)
+                return fail("two adjacent free blocks", bp);
+            free_in_heap += (size_t)is_free;
+            prev_free = is_free;
+        }
+    }
+#if USES_FREE_LISTS
+    size_t free_in_lists = 0;
+    for (int i = 0; i < NUM_LISTS; i++) {
+        void *prev = NULL;
+        for (void *bp = free_lists[i]; bp != NULL; prev = bp, bp = NEXT_FREE(bp)) {
+            if (GET_ALLOC(HDRP(bp)))
+                return fail("allocated block on a free list", bp);
+            if (PREV_FREE(bp) != prev)
+                return fail("broken list link", bp);
+            if (list_index(GET_SIZE(HDRP(bp))) != i)
+                return fail("block in the wrong size class", bp);
+            if (++free_in_lists > free_in_heap)
+                return fail("more listed blocks than free blocks", bp);
+        }
+    }
+    if (free_in_lists != free_in_heap)
+        return fail("free block missing from the lists", NULL);
+#endif
+    return 0;
 }
